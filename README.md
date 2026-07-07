@@ -22,13 +22,14 @@ code-mode verifier generation:
 - **Schema-guard** (`_SchemaErr`): a verifier querying an invented column is rejected at gen time instead of silently mis-verifying.
 - **Two-sided accept-gate** (`validate_two_sided`): a verifier ships only if the no-op state → `others` **and** the model's own reference solution → `complete`. Catches both too-loose and over-strict/unsatisfiable verifiers.
 
-### 3. `realapp/` — REAL-app dataset (4 real apps, 3 domains, 20/21 two-sided-gated)
+### 3. `realapp/` — REAL-app dataset (5 real apps, 4 domains, 25/26 two-sided-gated)
 Batch-generated on **actual self-hosted apps** (not synthetic reimplementations):
 | app | domain | tasks | two-sided pass |
 |---|---|---|---|
 | Gitea 1.22.6 (×2 instances) | git forge | 10 | 10/10 |
 | Shiori 1.8.0 | bookmarks | 5 | 4/5 |
 | Memos 0.29.1 | notes | 5 | 5/5 |
+| Gotify 2.9.1 | notifications | 5 | 5/5 |
 | Gitea × Gitea (cross-app) | git forge | 1 | 1/1 |
 
 Verifiers read each app's **real SQLite database**; includes `real_gitea/` (a live-app capstone that

@@ -1,15 +1,21 @@
 {
-  "real_apps": 4,
+  "real_apps": 5,
   "domains": [
     "bookmarks (Shiori)",
     "git forge (Gitea)",
-    "notes (Memos)"
+    "notes (Memos)",
+    "notifications (Gotify)"
   ],
   "single": {
     "gitea": {
       "tasks": 5,
       "gate_passed": 5,
       "domain": "git forge (Gitea)"
+    },
+    "gotify": {
+      "tasks": 5,
+      "gate_passed": 5,
+      "domain": "notifications (Gotify)"
     },
     "memos": {
       "tasks": 5,
@@ -35,7 +41,7 @@
     }
   },
   "totals": {
-    "tasks": 21,
-    "gate_passed": 20
+    "tasks": 26,
+    "gate_passed": 25
   }
 }

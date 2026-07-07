@@ -2,13 +2,14 @@
 
 Produced by the one-click pipeline `scripts/realapp_pipeline.sh` over REAL self-hosted apps.
 
-## Contents (21 tasks, 20/21 pass the two-sided gate) — 4 real apps, 3 domains
+## Contents (26 tasks, 25/26 pass the two-sided gate) — 5 real apps, 4 domains
 | set | app(s) | domain | tasks | gate_passed |
 |---|---|---|---|---|
 | single | gitea (real Gitea 1.22.6, :3999) | git forge | 5 | 5/5 |
 | single | tracker (real Gitea 1.22.6, :4001) | git forge | 5 | 5/5 |
 | single | shiori (real Shiori 1.8.0) | bookmarks | 5 | 4/5 |
 | single | memos (real Memos 0.29.1) | notes | 5 | 5/5 |
+| single | gotify (real Gotify 2.9.1) | notifications | 5 | 5/5 |
 | cross | gitea × tracker (mirror security issues by title) | git forge | 1 | 1/1 |
 
 The 1 shiori miss = the gate correctly rejecting an over-strict verifier it couldn't fix in-budget
