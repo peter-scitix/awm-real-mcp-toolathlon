@@ -1,0 +1,37 @@
+{
+  "name": "real-mcp-decathlon",
+  "summary": "Toolathlon-style long-horizon agent tasks grounded on REAL self-hostable, no-key MCP servers, with execution verifiers hardened across 4 rounds (structured / real-schema / exact-rows / anti-collateral / committed-blob / branch-isolation / memory-exact).",
+  "generator": "scripts/mcpenv_gen.py (uses awm.gpt.GPTClient -> scitix claude-opus-4-8 via Anthropic Messages protocol)",
+  "verifier_mode": "code (returns complete/others; deterministic; RL-ready)",
+  "real_mcp_servers": {
+    "probed_total_tools": 58,
+    "servers": {
+      "filesystem": 14, "git": 12, "sqlite": 6, "memory": 9,
+      "time": 2, "fetch": 1, "everything": 13, "sequentialthinking": 1
+    },
+    "note": "All run via npx/uvx with no API key. States are hand-built workspaces (git repo + data.db + CSV/docs)."
+  },
+  "verification_protocol": {
+    "sound": "reference-solve reaches complete AND no-op/unsolved reaches others",
+    "anti_collateral": "extra rows/tickets/changelog/memory entities beyond the mandated set -> others",
+    "committed_blob": "committed file CONTENT checked via git show <hash>:<path>, not the working tree",
+    "memory_exact": "memory.json knowledge-graph validated by SET-EQUALITY (reject extras), not issubset",
+    "schema_guard": "gen-time: a verifier querying an invented column raises an uncatchable _SchemaErr -> regenerated"
+  },
+  "domains": [
+    {"key": "ops",      "workspace": "ws_ops",      "tasks": 3, "servers": ["filesystem","git","sqlite","memory"],        "sound": true, "verified_steps": "~18", "theme": "inventory reconciliation (CSV<->DB drift) + restock/ticket pipeline + TODO/FIXME sweep+changelog+triage"},
+    {"key": "dev",      "workspace": "ws_devrepo",  "tasks": 2, "servers": ["filesystem","git","sqlite","memory"],        "sound": true, "verified_steps": "~16", "theme": "code-scan table vs actual source markers reconciliation; severity-driven security-issue triage + changelog"},
+    {"key": "sched",    "workspace": "ws_sched",    "tasks": 2, "servers": ["time","sqlite","filesystem","git","memory"], "sound": true, "verified_steps": "17",  "theme": "double-booking audit + room-roster reconciliation; includes a hidden-branch difficulty feature"},
+    {"key": "etl",      "workspace": "ws_etl",      "tasks": 2, "servers": ["filesystem","sqlite"],                       "sound": true, "verified_steps": "497", "theme": "ETL load + orphan/dedupe reconciliation; price-drift reconciliation raw catalog vs supplier feed"},
+    {"key": "wiki",     "workspace": "ws_wiki",     "tasks": 2, "servers": ["filesystem","git"],                          "sound": true, "verified_steps": "13",  "theme": "docs link-hygiene reconciliation + verified snapshot commit (committed-blob checked)"},
+    {"key": "incident", "workspace": "ws_incident", "tasks": 2, "servers": ["filesystem","git","sqlite","memory"],        "sound": true, "verified_steps": "~18", "theme": "incident-tracker reconciliation (logs<->DB<->manifest); severity-escalation sweep + branch report"}
+  ],
+  "totals": {"domains": 6, "tasks": 13, "all_domains_sound": true},
+  "files_per_domain": {"tasks": "<key>_tasks.jsonl", "verifier": "<key>_verifier.jsonl", "workspace": "ws_<...>/ (git repo; data.db where applicable; .gitignore excludes memory.json)"},
+  "toolathlon_parity": {
+    "real_mcp": true,
+    "long_horizon": "~13-20 tool calls (etl outlier 497), cross-server >=2",
+    "execution_verified": true,
+    "gap_vs_toolathlon": "Toolathlon's 32 apps are REAL branded products (Notion/K8s/BigQuery, need accounts/keys); here 6 domains on ~8 no-key servers + hand-built states. Scale to many more apps is what the AWM pipeline (scripts/awm_scale_pilot.py) provides."
+  }
+}

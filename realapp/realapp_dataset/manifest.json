@@ -1,0 +1,41 @@
+{
+  "real_apps": 4,
+  "domains": [
+    "bookmarks (Shiori)",
+    "git forge (Gitea)",
+    "notes (Memos)"
+  ],
+  "single": {
+    "gitea": {
+      "tasks": 5,
+      "gate_passed": 5,
+      "domain": "git forge (Gitea)"
+    },
+    "memos": {
+      "tasks": 5,
+      "gate_passed": 5,
+      "domain": "notes (Memos)"
+    },
+    "shiori": {
+      "tasks": 5,
+      "gate_passed": 4,
+      "domain": "bookmarks (Shiori)"
+    },
+    "tracker": {
+      "tasks": 5,
+      "gate_passed": 5,
+      "domain": "git forge (Gitea)"
+    }
+  },
+  "cross": {
+    "gitea_tracker": {
+      "tasks": 1,
+      "gate_passed": 1,
+      "domain": "cross"
+    }
+  },
+  "totals": {
+    "tasks": 21,
+    "gate_passed": 20
+  }
+}

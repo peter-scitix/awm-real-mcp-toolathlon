@@ -1,0 +1,412 @@
+diff --git a/awm/core/verifier.py b/awm/core/verifier.py
+index 68021d5..d1f9ee3 100644
+--- a/awm/core/verifier.py
++++ b/awm/core/verifier.py
+@@ -80,24 +80,77 @@ def code_verification_prompt(scenario: str, task: str, db_dump: str) -> list[dic
+     ]
+ 
+ 
++class _SchemaErr(BaseException):
++    """Raised (uncatchable by a verifier's `except Exception`) when the generated code
++    queries a non-existent table/column, so gen-time validation REJECTS invented-schema
++    verifiers instead of letting the verifier's own catch-all mask them as 'others'."""
++
++
++def _schema_guard_sqlite():
++    """A sqlite3 shim whose cursor/connection .execute converts a 'no such column/table'
++    OperationalError -> _SchemaErr (a BaseException), surfacing invented schema past the
++    verifier's try/except so validate() can retry with feedback."""
++    import types
++    shim = types.ModuleType("sqlite3")
++    for a in dir(sqlite3):
++        try:
++            setattr(shim, a, getattr(sqlite3, a))
++        except Exception:
++            pass
++
++    def _wrap_exec(orig):
++        def ex(sql, *p, **k):
++            try:
++                return orig(sql, *p, **k)
++            except sqlite3.OperationalError as e:
++                if "no such column" in str(e) or "no such table" in str(e):
++                    raise _SchemaErr(f"invented schema: {e} | SQL: {str(sql)[:120]}")
++                raise
++        return ex
++
++    def connect(*a, **k):
++        con = sqlite3.connect(*a, **k)
++        try:
++            con.execute = _wrap_exec(con.execute)
++        except Exception:
++            pass
++        _oc = con.cursor
++
++        def cursor(*ca, **ck):
++            cu = _oc(*ca, **ck)
++            try:
++                cu.execute = _wrap_exec(cu.execute)
++            except Exception:
++                pass
++            return cu
++        try:
++            con.cursor = cursor
++        except Exception:
++            pass
++        return con
++    shim.connect = connect
++    return shim
++
++
+ def execute_verification_code(
+     python_code: str,
+     function_name: str,
+     initial_db_path: str,
+     mode: VerificationMode = VerificationMode.sql,
++    final_db_path: str | None = None,
+ ) -> dict:
+ 
+     if not os.path.exists(initial_db_path):
+         raise RuntimeError(f"Database not found: {initial_db_path}")
+ 
+-    final_db_path = initial_db_path  # use same db for testing
++    final_db_path = final_db_path or initial_db_path  # default: same db (no-op self-test)
+     original_mode = os.stat(initial_db_path).st_mode
+ 
+     try:
+         os.chmod(initial_db_path, 0o444)
+ 
+         namespace = {
+-            'sqlite3': sqlite3,
++            'sqlite3': _schema_guard_sqlite(),
+             'json': json,
+         }
+ 
+@@ -133,6 +186,9 @@ def execute_verification_code(
+ 
+         return {"execution_status": "success", "result": result}
+ 
++    except _SchemaErr as e:
++        # invented column/table -> reject at gen time so the model retries with real schema
++        return {"execution_status": "error", "error_message": f"Invented schema (fatal verifier bug): {str(e)}"}
+     except Exception as e:
+         return {"execution_status": "error", "error_message": f"Execution error: {str(e)}"}
+     finally:
+@@ -142,6 +198,73 @@ def execute_verification_code(
+             pass
+ 
+ 
++def validate_two_sided(
++    verifier_code: str,
++    function_name: str,
++    reference_solution_code: str | None,
++    initial_db_path: str,
++) -> tuple[bool, str]:
++    """Gen-time TWO-SIDED soundness gate for CODE-mode verifiers.
++
++    REJECT-side: verifier(initial, initial) must return 'others' — a no-op (agent did
++      nothing) is never 'complete'. Catches always-accept / too-loose verifiers.
++    ACCEPT-side: apply the model's OWN reference_solution to a copy of the db, then
++      verifier(initial, solved_copy) must return 'complete'. Catches over-strict /
++      unsatisfiable verifiers (e.g. a check no correct solution can satisfy).
++
++    Returns (ok, detail). If reference_solution is absent, only the reject-side runs.
++    """
++    import shutil, tempfile
++    r = execute_verification_code(verifier_code, function_name, initial_db_path, mode=VerificationMode.code)
++    if r.get("execution_status") != "success":
++        return False, f"reject-side exec failed: {r.get('error_message')}"
++    val = str((r.get("result") or {}).get("result", "")).lower()
++    if val != "others":
++        return False, (f"reject-side: the untouched initial state (agent did nothing) returned '{val}', "
++                       "expected 'others'. The verifier is too loose — require the actual mandated changes.")
++
++    if not reference_solution_code:
++        return True, "reject-side ok (no reference_solution provided; accept-side skipped)"
++
++    tmpdir = tempfile.mkdtemp(prefix="awm_acceptgate_")
++    solved = os.path.join(tmpdir, "final.db")
++    try:
++        shutil.copy(initial_db_path, solved)
++        for ext in ("-wal", "-shm"):  # WAL-mode dbs keep data in sidecars; copy them too
++            if os.path.exists(initial_db_path + ext):
++                shutil.copy(initial_db_path + ext, solved + ext)
++        try:
++            os.chmod(solved, 0o644)
++        except Exception:
++            pass
++        ns = {"sqlite3": sqlite3, "json": json, "os": os, "__builtins__": __builtins__}
++        try:
++            exec(reference_solution_code, ns)
++            apply_fn = ns.get("apply_reference_solution")
++            if not callable(apply_fn):
++                return False, "reference_solution has no callable apply_reference_solution(db_path)"
++            apply_fn(solved)
++        except Exception as e:
++            return False, (f"reference_solution (the model's own correct solution) errored: {type(e).__name__}: {e}. "
++                           "Fix the reference so it produces a valid correct final state.")
++        r2 = execute_verification_code(verifier_code, function_name, initial_db_path,
++                                       mode=VerificationMode.code, final_db_path=solved)
++        if r2.get("execution_status") != "success":
++            return False, f"accept-side exec failed: {r2.get('error_message')}"
++        val2 = str((r2.get("result") or {}).get("result", "")).lower()
++        if val2 != "complete":
++            return False, ("accept-side: the verifier REJECTED the model's OWN reference solution "
++                           f"(returned '{val2}', expected 'complete'). The verifier is over-strict/unsatisfiable "
++                           "(e.g. an assertion no correct, no-collateral final state can satisfy). "
++                           "Re-derive the checks so a correct solution passes, consistent with your reasoning.")
++        return True, "two-sided ok (no-op->others, reference_solution->complete)"
++    finally:
++        try:
++            shutil.rmtree(tmpdir)
++        except Exception:
++            pass
++
++
+ def load_existing_results(output_path: str) -> dict[str, dict]:
+     # for resume
+     if not os.path.exists(output_path):
+@@ -198,7 +321,9 @@ class VerificationCodeGenerator:
+             "messages": messages,
+             "model": self.args.model,
+             "temperature": 1.0,
+-            "max_tokens": 32000,
++            # verifier + reference_solution for complex tasks (e.g. jira) can exceed 32k and
++            # truncate; allow more headroom (still capped by ANTHROPIC_MAX_TOKENS env).
++            "max_tokens": int(os.environ.get("AWM_VERIFIER_MAX_TOKENS", "60000")),
+         }
+ 
+     def _build_error_summary_request(self, error_message: str, python_code: str) -> dict:
+@@ -235,6 +360,9 @@ Provide:
+             "task": task,
+             "verification": {
+                 "code": generation_result.get("python_code") if generation_result else None,
++                "reference_solution": generation_result.get("reference_solution") if generation_result else None,
++                "soundness_gate": state.get("gate_detail"),
++                "gate_passed": bool(state.get("success")),
+                 "raw_response": state["raw_response"],
+             },
+         }
+@@ -434,14 +562,32 @@ Provide:
+                     mode=self.args.mode,
+                 )
+ 
+-                if exec_result.get("execution_status") == "success":
++                ok = exec_result.get("execution_status") == "success"
++                fail_msg = exec_result.get("error_message", "Unknown execution error")
++
++                # Two-sided soundness gate (code mode): no-op must be 'others', and the model's
++                # own reference_solution must verify as 'complete'. Rejects both too-loose and
++                # over-strict/unsatisfiable verifiers, forcing a regeneration with feedback.
++                if ok and self.args.mode == VerificationMode.code:
++                    gate_ok, gate_detail = validate_two_sided(
++                        verifier_code=python_code,
++                        function_name=function_name,
++                        reference_solution_code=result.get("reference_solution"),
++                        initial_db_path=info["db_path"],
++                    )
++                    state["gate_detail"] = gate_detail
++                    if not gate_ok:
++                        ok = False
++                        fail_msg = f"gen-time soundness gate failed: {gate_detail}"
++
++                if ok:
+                     state["success"] = True
+-                    logger.debug(f"[{scenario}] Verification code test passed (attempt {current_attempt})")
++                    logger.debug(f"[{scenario}] Verification code passed (attempt {current_attempt}); gate: {state.get('gate_detail')}")
+                     for task_idx in task_map[key]:
+                         self._finalize_task(scenario, task, task_idx, state)
+                 else:
+-                    error_msg = exec_result.get("error_message", "Unknown execution error")
+-                    logger.debug(f"[{scenario}] Execution error (attempt {current_attempt}): {error_msg}")
++                    error_msg = fail_msg
++                    logger.debug(f"[{scenario}] Rejected (attempt {current_attempt}): {error_msg}")
+ 
+                     if current_attempt < max_attempts:
+                         state["needs_error_summary"] = True
+diff --git a/awm/prompts.py b/awm/prompts.py
+index 8b25ffa..2b265e6 100644
+--- a/awm/prompts.py
++++ b/awm/prompts.py
+@@ -1,31 +1,25 @@
+ TASK_GENERATION_SYSTEM_PROMPT = """You are an expert in web automation and user task analysis. Your job is to generate realistic, diverse user tasks for scenarios."""
+ 
+-TASK_GENERATION_USER_PROMPT = """Generate {num_tasks} realistic and diverse user tasks for the following scenario.
++TASK_GENERATION_USER_PROMPT = """Generate {num_tasks} realistic, diverse, and LONG-HORIZON user tasks for the following scenario. Every task must be a COMPLEX MULTI-STEP WORKFLOW (like real operational work), NOT a single action — target roughly 12-20 sequential tool/API calls per task.
+ 
+ Scenario: {scenario_name}
+ Description: {scenario_description}
+ 
+ Requirements:
+-1. Tasks should be specific and actionable
+-2. Cover different user scenarios (beginner to advanced)
+-3. Include both common and less common use cases
+-4. Tasks should be practical and realistic
+-5. Each task should be a single sentence including all the necessary information to complete. For example, if the task is to post a tweet, the task should include the tweet content. If the task is querying the weather, the task should include a specific location.
+-6. If the scenario typically requires authentication, EXCLUDE any authentication, login, logout, or user registration tasks - assume the user is already logged in
+-7. If the scenario typically requires authentication, all tasks should be from the perspective of the current authenticated user
+-8. Return ONLY a JSON array of tasks, no additional text or annotations
+-9. The scenario is a simplified version providing API endpoints for task completion. Avoid generating tasks that require direct user interaction such as download a file, open a page, etc.
+-
+-Examples:
+-- For scenario "Amazon", a task could be "Search for 'laptop' and add the cheapest result to the cart"
+-- For scenario "Reddit", a task could be "Get the number of posts in the 'r/python' subreddit"
+-- For scenario "Expedia", a task could be "Book a flight from New York to London on October 1st"
+-- For scenario "Twitter/X", a task could be "Post a tweet with a photo, add alt text \"Sunset over the city\", include the hashtag #Photography, and mention @Adobe."
+-- For scenario "LinkedIn", a task could be "Update my profile headline to 'Senior Data Analyst | SQL, Python, Tableau' and rewrite the About section to a concise 3-paragraph summary highlighting business impact."
+-- For scenario "Facebook", a task could be "Share your latest post to your friend list."
+-- For scenario "Google Maps", a task could be "Get 5 most popular restaurants in San Francisco."
+-
+-
++1. LONG-HORIZON: each task must decompose into MANY dependent sub-steps where later steps use the results of earlier ones (e.g., list/search -> filter/inspect -> decide -> create/update/delete MULTIPLE records -> re-check -> finalize). Aim for ~12-20 tool calls per task.
++2. CONDITIONAL LOGIC over live data: include branching the agent must evaluate against the database - e.g., "for each <entity> that satisfies <condition>, do X; otherwise do Y", capacity/threshold limits, ordering/tie-breaks, or "only if" guards.
++3. MULTI-ENTITY / MULTI-TABLE: touch several different tables and MIX read + write operations (create, update, and delete across multiple records) - never a single-table one-shot.
++4. REALISTIC OPERATIONAL WORKFLOWS: model genuine multi-stage jobs an operator/admin/power-user does in this domain (batch processing, reconciliation, review-and-approve pipelines, constrained scheduling, report-then-act).
++5. SELF-CONTAINED: include ALL concrete details needed (names, ids, dates, quantities, thresholds, exact note text, target values) so the outcome is unambiguous and deterministically checkable.
++6. VERIFIABLE END-STATE: the outcome must be checkable purely from the resulting database state (which rows were created/updated/deleted and to what values); avoid outcomes that leave no persistent trace.
++7. If the scenario needs authentication, EXCLUDE login/logout/registration; assume the current authenticated user (user_id=1) and write every task from that user's perspective.
++8. DIVERSE across the scenario's subsystems and operation mixes - do NOT rephrase the same workflow.
++9. The scenario exposes API endpoints only (no UI). Avoid tasks needing direct UI interaction (downloads, opening pages).
++10. Return ONLY a JSON object of tasks, no extra text.
++
++Examples of the REQUIRED long-horizon style (adapt to THIS scenario's domain and entities):
++- "For every order placed before 2024-06-01 still in status 'pending', look up the customer's loyalty tier; for 'gold' customers apply a 10 percent discount to the order total and set the order to 'priority', for all others leave the total unchanged; then for each of those orders create a shipment with carrier 'UPS', decrement each ordered product's stock by the ordered quantity, and finally set any product whose stock falls below its reorder_threshold to status 'backordered'."
++- "Review all class bookings for the week starting 2024-09-16; for each class that is over its capacity, move the most-recently-booked students to the waitlist (by booking time) until capacity is met and add a message record notifying each moved student; then for any class left with fewer than 3 confirmed students, cancel the class, refund each affected booking's package credit, and record a cancellation note 'Cancelled due to low enrollment'."
+ 
+ Output format:
+ {{
+@@ -847,10 +841,12 @@ You only output UTF-8 encoded string, avoid any emoji or special characters. You
+ 
+ CRITICAL REQUIREMENTS:
+ 1. The verification code must be 100% deterministic and rule-based. If you cannot determine the results, just return {"result": "others"}.
+-2. The code must return {"result": "complete"} ONLY when you are 100% certain the task was completed
+-3. In ALL other cases (uncertainty, partial completion, errors), return {"result": "others"}
+-4. The code should handle edge cases gracefully without exceptions
+-5. Use defensive programming - assume inputs may be malformed or missing"""
++2. The code must return {"result": "complete"} ONLY when you are 100% certain the task was completed.
++3. In ALL other cases (uncertainty, partial completion, errors), return {"result": "others"}.
++4. STRUCTURED, NOT SUBSTRING: parse the actual data and compare EXACT values (specific rows, per-item quantities, exact counts). A verifier that a wrong solution can trivially satisfy (bare substring match, count>0, "row exists") is a bug, not a safety margin.
++5. USE THE REAL SCHEMA ONLY: query ONLY the exact table and column names present in the provided DB dump. Querying a non-existent column/table is a FATAL verifier bug (it silently mis-verifies) — never invent columns to fit the task wording.
++6. NO COLLATERAL DAMAGE: verify the mandated change set EXACTLY — reject solutions that also create spurious rows or mutate records the task said to leave untouched. Presence-only checks are not acceptable.
++7. ERROR DISCIPLINE: do NOT wrap verification LOGIC in a blanket try/except that masks a genuinely-correct final state as "others". Guard only the DB connection; let a truly correct state return "complete"."""
+ 
+ CODE_VERIFICATION_USER_PROMPT = """You need to generate a Python verification function that DIRECTLY determines whether an AI agent successfully completed a task. This function will be used in Reinforcement Learning where NO additional LLM judgment is available - the code output is the FINAL verdict.
+ 
+@@ -906,11 +902,39 @@ def verify_task_completion(initial_db_path: str, final_db_path: str, final_answe
+ 2. Use sqlite3 for database operations
+ 3. Use re module for regex pattern matching on final_answer
+ 4. Handle None/empty final_answer gracefully
+-5. Use try-except ONLY for database connection errors, NOT for logic
++5. Use try-except ONLY for the DB CONNECTION, NOT for query logic (see STRICTNESS rule E)
+ 6. Make the code robust to handle edge cases
+ 7. Return {{"result": "complete"}} ONLY when ALL conditions are met with 100% certainty
+ 8. Return {{"result": "others"}} in ANY other situation
+ 
++## STRICTNESS RULES (anti-gaming — a loose verifier is a defect, not a safety margin)
++
++A. STRUCTURED, NOT SUBSTRING. Parse rows/columns and assert EXACT values (specific ids, per-item qty, exact counts/tallies). Never accept a bare substring like '3' or 'created' from final_answer or a text column — those also match dates, ids, and column names. If the task says "set status='shipped' for order 42", assert that exact row's exact value, not that the word 'shipped' appears somewhere.
++
++B. REAL SCHEMA ONLY. Use ONLY table/column names that appear verbatim in the Database Dump above. Do NOT invent a column to match the task's wording (e.g. do not SELECT `symbol` if the table has `name`). A query on a non-existent column raises OperationalError — do NOT swallow it with a bare `except: return []`; that turns a verifier bug into a silent wrong verdict. Inspect the dump and match column names exactly.
++
++C. REQUIRE THE EXACT ROWS, COVER ALL AFFECTED. For each change the task mandates, assert the specific row (matching key AND the exact new field values) EXISTS in final_db. Cover EVERY affected entity/id the task implies — never hardcode/spot-check a subset. A correct solution must not be able to OMIT a required row and still pass.
++
++D. NO COLLATERAL DAMAGE (anti-over-eager). Diff final_db against initial_db: assert the set of changed rows is EXACTLY the mandated set. Reject solutions that create EXTRA/spurious rows, or that modify rows/tables the task said to leave untouched (compare counts and specific rows against initial_db). Presence-only ("the row is there") is NOT sufficient — extra writes must fail the check.
++
++E. ERROR DISCIPLINE. Do NOT wrap the whole function body in `try/except: return {{"result":"others"}}`. That masks BOTH verifier bugs and genuinely-correct states. Open the two DB connections defensively, but run the comparison logic WITHOUT a catch-all so a truly-correct final state returns "complete". A missing/corrupt DB is a harness error and may raise.
++
++F. INITIAL-VS-FINAL. When a task mandates a change, confirm it actually happened by comparing final_db to initial_db (the value differs / the row is new) — do not pass a state that was already true before the agent acted.
++
++## Reference solution (for the gen-time soundness gate)
++
++Also provide a `reference_solution`: a Python function
++`def apply_reference_solution(db_path: str) -> None` that opens the db READ-WRITE
++(`sqlite3.connect(db_path)`, then commit) and applies ONE genuinely-correct, no-collateral
++final state — every effect the task mandates, and nothing extra.
++
++At generation time your verifier is cross-checked BOTH ways and REGENERATED if either fails:
++  - the UNTOUCHED initial state must verify as "others" (so the verifier can't be trivially passed), AND
++  - the state produced by your OWN apply_reference_solution must verify as "complete".
++So keep the verifier and the reference solution mutually consistent: never assert a condition
++that no correct, no-collateral solution can satisfy (that makes the verifier unsatisfiable). If
++your reasoning excludes a row from a check, make sure the CODE excludes it too.
++
+ ## Output Format
+ 
+ You must output a valid JSON object (no markdown fences):
+@@ -918,7 +942,8 @@ You must output a valid JSON object (no markdown fences):
+     "reasoning": "Explain what checks are needed to verify this specific task",
+     "verification_strategy": "query_based" | "modification_based" | "combined",
+     "key_checks": ["list of specific checks the code will perform"],
+-    "python_code": "the complete Python function code as a string",
++    "python_code": "the complete verify_task_completion function code as a string",
++    "reference_solution": "the complete apply_reference_solution(db_path) function code as a string",
+     "function_name": "verify_task_completion"
+ }}
+ 
+@@ -928,34 +953,37 @@ You must output a valid JSON object (no markdown fences):
+ def verify_task_completion(initial_db_path: str, final_db_path: str, final_answer: str | None = None) -> dict:
+     import sqlite3
+     import re
+-    
+-    # Helper to safely query database
+-    def safe_query(db_path: str, query: str, params: tuple = ()) -> list:
+-        try:
+-            conn = sqlite3.connect(f"file:{{db_path}}?mode=ro", uri=True)
+-            cursor = conn.cursor()
+-            cursor.execute(query, params)
+-            results = cursor.fetchall()
+-            conn.close()
+-            return results
+-        except Exception:
+-            return []
+-    
+-    # For query tasks: validate final_answer contains expected info
+-    # For modification tasks: compare database states
+-    # For combined: do both
+-    
+-    # Example check for modification task:
+-    # initial_count = len(safe_query(initial_db_path, "SELECT * FROM orders WHERE user_id = ?", (1,)))
+-    # final_count = len(safe_query(final_db_path, "SELECT * FROM orders WHERE user_id = ?", (1,)))
+-    # if final_count > initial_count:
+-    #     return {{"result": "complete"}}
+-    
+-    # Example check for query task:
+-    # if final_answer and re.search(r"price.*\\$[\\d.]+", final_answer, re.IGNORECASE):
+-    #     return {{"result": "complete"}}
+-    
+-    return {{"result": "others"}}
++
++    # Connect defensively (rule E: guard the CONNECTION only, never the logic).
++    def q(path):
++        con = sqlite3.connect(f"file:{{path}}?mode=ro", uri=True)
++        return con
++    try:
++        ci = q(initial_db_path); cf = q(final_db_path)
++    except Exception:
++        return {{"result": "others"}}  # harness/connection error only
++
++    # --- comparison logic runs WITHOUT a catch-all (rule E) ---
++    # NOTE: query ONLY real columns from the dump (rule B). Do not `except` a query error.
++
++    # Rule C: assert the EXACT mandated row exists with the EXACT new values (cover ALL ids).
++    # Example (adapt table/columns to the REAL schema shown in the dump):
++    # required = {{42: "shipped", 43: "shipped"}}   # every order the task names
++    # rows = dict(cf.execute("SELECT id, status FROM orders WHERE id IN (42,43)").fetchall())
++    # if rows != required:
++    #     return {{"result": "others"}}
++
++    # Rule D + F: no collateral damage & the change is real.
++    # before = dict(ci.execute("SELECT id, status FROM orders").fetchall())
++    # after  = dict(cf.execute("SELECT id, status FROM orders").fetchall())
++    # changed = {{k for k in after if before.get(k) != after.get(k)}}
++    # if changed != {{42, 43}}:                     # exactly the mandated set, no extras
++    #     return {{"result": "others"}}
++
++    # Rule A: structured checks on final_answer if the task asks for a reported value.
++    # (parse the specific number/field; never a bare substring)
++
++    return {{"result": "complete"}}   # only if every mandated condition held exactly
+ ```
+ 
+ Now generate the verification code for the given task."""
+\ No newline at end of file
